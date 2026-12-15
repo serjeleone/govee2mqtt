@@ -1,5 +1,13 @@
 # Changelog
 
+## [2026-12-16]
+
+### Fixed
+
+- Fixed misleading authentication errors when DreamView or One Click synchronization is interrupted.
+- Added one retry for interrupted cloud reads without replaying device commands after a lost response.
+- Improved diagnostics for incomplete cloud responses.
+
 ## [2026-11-19]
 
 ### Changed

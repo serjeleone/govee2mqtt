@@ -1,5 +1,6 @@
 pub mod ble;
 pub mod cache;
+mod cloud_http;
 pub mod commands;
 pub mod hass_mqtt;
 pub mod lan_api;

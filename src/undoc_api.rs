@@ -457,6 +457,28 @@ impl Clone for GoveeUndocumentedApi {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Home Layout rejected {source_name} authorization ({status})")]
+struct LayoutRejected {
+    source_name: &'static str,
+    status: u64,
+}
+
+fn check_layout_status(status: u64, community: bool) -> anyhow::Result<()> {
+    if matches!(status, 401 | 403) {
+        // Preserve the typed refusal. An ordinary negative cache entry only stores text.
+        let source_name = if community { "legacy Community" } else { "account" };
+        return Err(NoCacheError(LayoutRejected { source_name, status }.into()).into());
+    }
+    anyhow::ensure!(status == 200, "Home Layout returned status {status}");
+    Ok(())
+}
+
+fn layout_refusal(err: &anyhow::Error) -> Option<u64> {
+    let marker = err.downcast_ref::<NoCacheError>()?;
+    marker.0.downcast_ref::<LayoutRejected>().map(|e| e.status)
+}
+
 impl GoveeUndocumentedApi {
     pub fn new<E: Into<String>, P: Into<String>>(email: E, password: P) -> Self {
         let email = email.into();
@@ -834,12 +856,7 @@ impl GoveeUndocumentedApi {
         }
 
         if !status.is_success() {
-            let msg = format!(
-                "request {url} status {}: {}. Response body: {}",
-                status.as_u16(),
-                status.canonical_reason().unwrap_or(""),
-                String::from_utf8_lossy(&body_bytes)
-            );
+            let msg = format!("request {url} status {status}");
             return Err(classify_login_http_error(status.as_u16(), msg));
         }
 
@@ -851,11 +868,9 @@ impl GoveeUndocumentedApi {
             status: u64,
         }
 
-        let resp: Response = serde_json::from_slice(&body_bytes).with_context(|| {
-            format!(
-                "parsing {url} login response: {}",
-                String::from_utf8_lossy(&body_bytes)
-            )
+        let resp: Response = serde_json::from_slice(&body_bytes).map_err(|_| {
+            anyhow::anyhow!("Invalid account login response (HTTP {status}, API status {:?})",
+                classify_login_status(&body_bytes))
         })?;
 
         let ttl =
@@ -929,7 +944,7 @@ impl GoveeUndocumentedApi {
                 key: "community-login",
                 soft_ttl: ONE_DAY,
                 hard_ttl: HALF_DAY,
-                negative_ttl: Duration::from_secs(10),
+                negative_ttl: Duration::from_secs(300),
                 allow_stale: false,
             },
             async {
@@ -963,14 +978,22 @@ impl GoveeUndocumentedApi {
                     token: String,
                 }
 
-                let resp: Response = http_response_body(response).await?;
+                let status = response.status();
+                anyhow::ensure!(status.is_success(), "Legacy Community login: HTTP {status}");
+                let bytes = response.bytes().await.context("Reading legacy Community login")?;
+                let resp: Response = serde_json::from_slice(&bytes).map_err(|_| {
+                    anyhow::anyhow!("Invalid legacy Community login response (API status {:?})",
+                        classify_login_status(&bytes))
+                })?;
+                anyhow::ensure!(resp.status == 200, "Legacy Community login: status {}", resp.status);
 
                 let ts_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .expect("unix epoch in the past")
                     .as_millis();
 
-                let ttl_ms = resp.data.expiredAt as u128 - ts_ms;
+                let ttl_ms = (resp.data.expiredAt as u128).saturating_sub(ts_ms);
+                anyhow::ensure!(ttl_ms > 0, "Expired legacy Community token");
                 let ttl = Duration::from_millis(ttl_ms as u64).min(ONE_DAY);
 
                 Ok(CacheComputeResult::WithTtl(resp.data.token, ttl))
@@ -1050,49 +1073,54 @@ impl GoveeUndocumentedApi {
         &self,
         community_token: &str,
     ) -> anyhow::Result<Vec<OneClickComponent>> {
-        self.get_saved_one_click_shortcuts_for_auth(community_token, "one-click-shortcuts-community-v2").await
+        let result = self.get_saved_one_click_shortcuts_for_auth(community_token, true).await;
+        if result.as_ref().err().and_then(layout_refusal).is_some() {
+            self.invalidate_community_login();
+        }
+        result
     }
 
     async fn get_saved_one_click_shortcuts_for_auth(
-        &self, community_token: &str, auth_source: &str,
+        &self, token: &str, community: bool,
     ) -> anyhow::Result<Vec<OneClickComponent>> {
-        let cache_key = format!("home-layout-{}", Uuid::new_v5(&Uuid::NAMESPACE_DNS, community_token.as_bytes()).simple());
+        let cache_key = format!("home-layout-{}", Uuid::new_v5(&Uuid::NAMESPACE_DNS, token.as_bytes()).simple());
         cache_get(
             CacheGetOptions {
                 topic: "undoc-api",
                 key: &cache_key,
-                // Group and DreamView membership can change while the bridge
-                // is running, so refresh topology more often than scene media.
                 soft_ttl: FIFTEEN_MINS,
                 hard_ttl: ONE_DAY,
                 negative_ttl: Duration::from_secs(1),
                 allow_stale: false,
             },
             async {
-                let response = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .build()?
-                    .request(
-                        Method::GET,
-                        self.app_endpoint("/bff-app/v1/exec-plat/home"),
-                    )
-                    .header("Authorization", format!("Bearer {community_token}"))
-                    .header("appVersion", active_app_version().as_str())
-                    .header("clientId", &self.client_id)
-                    .header("clientType", "1")
-                    .header("iotVersion", "0")
-                    .header("timestamp", ms_timestamp())
-                    .header("User-Agent", user_agent(active_app_version().as_str()))
-                    .send()
-                    .await?;
-
-                if response.status() == reqwest::StatusCode::UNAUTHORIZED && auth_source == "one-click-shortcuts-community-v2" {
-                    self.invalidate_community_login();
-                }
-
-                let resp: OneClickResponse = http_response_body(response).await?;
-
-                anyhow::ensure!(resp.status == 200, "Home-layout API rejected the request (status {})", resp.status);
+                use crate::cloud_http::{fetch, Reply};
+                let timeout = Duration::from_secs(10);
+                let client = reqwest::Client::builder().timeout(timeout).build()?;
+                let mut retry = true;
+                let reply = fetch(&client, timeout, "Home Layout", &mut retry, |http| {
+                    let version = active_app_version();
+                    http.get(self.app_endpoint("/bff-app/v1/exec-plat/home"))
+                        .bearer_auth(token)
+                        .header("appVersion", version.as_str())
+                        .header("clientId", &self.client_id)
+                        .header("clientType", "1")
+                        .header("iotVersion", "0")
+                        .header("timestamp", ms_timestamp())
+                        .header("User-Agent", user_agent(version.as_str()))
+                }).await?;
+                let bytes = match reply {
+                    Reply::HttpError(response) => {
+                        check_layout_status(response.status().as_u16().into(), community)?;
+                        anyhow::bail!("Home Layout: HTTP {}", response.status());
+                    }
+                    Reply::Data(bytes) => bytes,
+                };
+                // Errors may arrive inside HTTP 200 without a data object.
+                let status = classify_login_status(&bytes).context("Home Layout: missing status or invalid JSON")?;
+                check_layout_status(status, community)?;
+                let resp: OneClickResponse = serde_json::from_slice(&bytes)
+                    .map_err(|_| anyhow::anyhow!("Home Layout: invalid components ({} bytes)", bytes.len()))?;
                 Ok(CacheComputeResult::Value(resp.data.components))
             },
         )
@@ -1100,16 +1128,22 @@ impl GoveeUndocumentedApi {
     }
 
     pub async fn get_home_layout(&self) -> anyhow::Result<Vec<OneClickComponent>> {
-        let account = async {
-            let token = self.account_token().await?;
-            self.get_saved_one_click_shortcuts_for_auth(&token, "account").await
-        }.await;
-        match account {
-            Ok(layout) => Ok(layout),
-            Err(_) => {
-                let token = self.login_community().await?;
-                self.get_saved_one_click_shortcuts(&token).await
+        let token = self.account_token().await.context("Home Layout account login")?;
+        let mut result = self.get_saved_one_click_shortcuts_for_auth(&token, false).await;
+        if result.as_ref().err().and_then(layout_refusal) == Some(401) {
+            self.invalidate_account_login();
+            let fresh = self.account_token().await.context("Home Layout: refreshing rejected account token (401)")?;
+            result = self.get_saved_one_click_shortcuts_for_auth(&fresh, false).await;
+        }
+        match result {
+            Err(primary) if layout_refusal(&primary).is_some() => {
+                let legacy = async {
+                    let token = self.login_community().await?;
+                    self.get_saved_one_click_shortcuts(&token).await
+                }.await;
+                legacy.with_context(|| format!("{primary:#}, legacy Community fallback failed"))
             }
+            other => other,
         }
     }
 
@@ -2453,5 +2487,26 @@ mod test {
             body["code"], "111222",
             "whitespace from email paste must be normalized end-to-end"
         );
+    }
+}
+
+#[cfg(test)]
+mod layout_auth_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_requires_an_explicit_layout_denial() {
+        for code in [401, 403] {
+            let body = format!(r#"{{"status":{code},"message":"denied"}}"#);
+            let status = classify_login_status(body.as_bytes()).unwrap();
+            let err = check_layout_status(status, false).unwrap_err();
+            assert_eq!(layout_refusal(&err), Some(code));
+        }
+        assert!(check_layout_status(200, false).is_ok());
+        for code in [400, 404, 429, 454, 455, 500, 503] {
+            assert_eq!(layout_refusal(&check_layout_status(code, false).unwrap_err()), None);
+        }
+        assert_eq!(layout_refusal(&anyhow::anyhow!("timeout after 401 bytes")), None);
+        assert_eq!(layout_refusal(&NoCacheError(anyhow::anyhow!("2FA")).into()), None);
     }
 }

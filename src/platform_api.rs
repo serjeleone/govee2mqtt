@@ -1305,25 +1305,7 @@ pub async fn http_response_body<R: serde::de::DeserializeOwned>(
 ) -> anyhow::Result<R> {
     let url = response.url().clone();
 
-    // Log rate limit headers when present
-    if let Some(remaining) = response
-        .headers()
-        .get("X-RateLimit-Remaining")
-        .and_then(|v| v.to_str().ok())
-    {
-        let reset = response
-            .headers()
-            .get("X-RateLimit-Reset")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("unknown");
-        let remaining_num: i64 = remaining.parse().unwrap_or(-1);
-        if remaining_num < 1000 {
-            log::warn!("Govee API rate limit: {remaining} requests remaining (resets at {reset})");
-        } else {
-            log::trace!("Govee API rate limit: {remaining} remaining (resets at {reset})");
-        }
-    }
-
+    log_rate_limit(&response);
     let status = response.status();
     if !status.is_success() {
         let body_bytes = response.bytes().await.with_context(|| {
@@ -1348,6 +1330,34 @@ pub async fn http_response_body<R: serde::de::DeserializeOwned>(
             status.canonical_reason().unwrap_or("")
         )
     })
+}
+
+pub(crate) fn log_rate_limit(response: &reqwest::Response) {
+    // Log rate limit headers when present
+    if let Some(remaining) = response
+        .headers()
+        .get("X-RateLimit-Remaining")
+        .and_then(|v| v.to_str().ok())
+    {
+        let reset = response
+            .headers()
+            .get("X-RateLimit-Reset")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("unknown");
+        let remaining_num: i64 = remaining.parse().unwrap_or(-1);
+        if remaining_num < 1000 {
+            log::warn!("Govee API rate limit: {remaining} requests remaining (resets at {reset})");
+        } else {
+            log::trace!("Govee API rate limit: {remaining} remaining (resets at {reset})");
+        }
+    }
+}
+
+fn is_platform_read(method: &Method, path: &str) -> bool {
+    (method == Method::GET && path == "/router/api/v1/user/devices")
+        || (method == Method::POST && matches!(path,
+            "/router/api/v1/device/state" | "/router/api/v1/device/scenes"
+            | "/router/api/v1/device/diy-scenes"))
 }
 
 const MAX_RETRIES: u32 = 3;
@@ -1387,42 +1397,61 @@ impl GoveeApiClient {
         url: T,
         body: Option<&B>,
     ) -> anyhow::Result<R> {
-        for attempt in 0..=MAX_RETRIES {
-            let mut request = self
-                .http
-                .request(method.clone(), url.clone())
-                .header("Govee-API-Key", &self.key);
-            if let Some(body) = body {
-                request = request.json(body);
-            }
-            let response = request.send().await?;
+        use crate::cloud_http::{fetch, Reply};
+        let url = url.into_url()?;
+        let read = is_platform_read(&method, url.path());
+        let label = format!("Platform API {method} {}", url.path());
+        let mut retry_available = read;
 
-            match retry_or_return(response, attempt).await {
-                RetryDecision::Success(resp) => return http_response_body(resp).await,
-                RetryDecision::Retry(delay) => {
-                    tokio::time::sleep(delay).await;
+        for attempt in 0..=MAX_RETRIES {
+            let reply = fetch(
+                &self.http, Duration::from_secs(60), &label, &mut retry_available,
+                |client| {
+                    let request = client.request(method.clone(), url.clone())
+                        .header("Govee-API-Key", &self.key);
+                    match body {
+                        Some(value) => request.json(value),
+                        None => request,
+                    }
+                },
+            ).await?;
+            match reply {
+                Reply::Data(data) => {
+                    if let Ok(status) = serde_json::from_slice::<EmbeddedRequestStatus>(&data) {
+                        if status.status != 200 {
+                            let code = reqwest::StatusCode::from_u16(status.status)
+                                .with_context(|| format!("{label}: API code {}", status.status))?;
+                            // Keep the offline/ownership signals used by service::state.
+                            let lower = status.message.to_ascii_lowercase();
+                            let reason = ["device is offline", "devices not belong you"]
+                                .into_iter().find(|msg| lower.contains(*msg)).unwrap_or("request rejected");
+                            return Err(HttpRequestFailed {
+                                status: code,
+                                content: format!("{label}: {reason}"),
+                            }.into());
+                        }
+                    }
+                    return serde_json::from_slice(&data)
+                        .map_err(|err| anyhow::anyhow!("{label}: invalid JSON response at line {}, column {}", err.line(), err.column()));
                 }
-                RetryDecision::Fail(resp) => return http_response_body(resp).await,
+                Reply::HttpError(response) => {
+                    let status = response.status();
+                    if attempt < MAX_RETRIES && (status.as_u16() == 429 || (read && status.is_server_error())) {
+                        let delay = retry_delay(&response, attempt);
+                        drop(response);
+                        tokio::time::sleep(delay).await;
+                    } else {
+                        anyhow::bail!("{label}: HTTP {status}");
+                    }
+                }
             }
         }
-
-        anyhow::bail!("Govee API request failed after {MAX_RETRIES} retries");
+        anyhow::bail!("{label}: retry budget exhausted")
     }
 }
 
-enum RetryDecision {
-    Success(reqwest::Response),
-    Retry(Duration),
-    Fail(reqwest::Response),
-}
-
-async fn retry_or_return(response: reqwest::Response, attempt: u32) -> RetryDecision {
+fn retry_delay(response: &reqwest::Response, attempt: u32) -> Duration {
     let status = response.status();
-
-    if status.is_success() {
-        return RetryDecision::Success(response);
-    }
-
     if status.as_u16() == 429 {
         // Respect Retry-After header if present, otherwise exponential backoff
         let delay = response
@@ -1439,22 +1468,12 @@ async fn retry_or_return(response: reqwest::Response, attempt: u32) -> RetryDeci
             MAX_RETRIES,
             delay
         );
-        return RetryDecision::Retry(delay);
+        return delay;
     }
 
-    if status.is_server_error() && attempt < MAX_RETRIES {
-        let delay = Duration::from_millis(INITIAL_BACKOFF_MS * 2u64.pow(attempt));
-        log::warn!(
-            "Govee API server error ({}), retry {}/{} after {:?}",
-            status.as_u16(),
-            attempt + 1,
-            MAX_RETRIES,
-            delay
-        );
-        return RetryDecision::Retry(delay);
-    }
-
-    RetryDecision::Fail(response)
+    let delay = Duration::from_millis(INITIAL_BACKOFF_MS * 2u64.pow(attempt));
+    log::warn!("Govee API server error ({status}), retry {}/{MAX_RETRIES} after {delay:?}", attempt + 1);
+    delay
 }
 
 #[cfg(test)]
@@ -1746,3 +1765,61 @@ mod test {
     }
 }
 
+
+#[cfg(test)]
+mod cloud_read_tests {
+    use super::*;
+
+    #[test]
+    fn only_known_reads_are_replayable() {
+        assert!(is_platform_read(&Method::GET, "/router/api/v1/user/devices"));
+        for op in ["state", "scenes", "diy-scenes"] {
+            assert!(is_platform_read(&Method::POST, &format!("/router/api/v1/device/{op}")));
+        }
+        for op in ["control", "unknown"] {
+            assert!(!is_platform_read(&Method::POST, &format!("/router/api/v1/device/{op}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_list_reconnects_but_control_is_not_replayed() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        for (path, read) in [("user/devices", true), ("device/control", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/router/api/v1/{path}", listener.local_addr().unwrap());
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let count = attempts.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().take(if read { 2 } else { 1 }) {
+                    let mut stream = stream.unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut buffer = [0; 4096];
+                    let mut n = 0;
+                    while !buffer[..n].windows(4).any(|s| s == b"\r\n\r\n") {
+                        let size = stream.read(&mut buffer[n..]).unwrap();
+                        if size == 0 { return; }
+                        n += size;
+                    }
+                    let body = if count.fetch_add(1, Ordering::SeqCst) == 0 { "{" } else { "{}" };
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}").unwrap();
+                }
+            });
+            let api = GoveeApiClient::new("test-key").unwrap();
+            let method = if read { Method::GET } else { Method::POST };
+            let result: anyhow::Result<JsonValue> = api.request_with_retry(method, url, None::<&()>).await;
+            if read {
+                assert_eq!(result.unwrap(), serde_json::json!({}));
+                assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            } else {
+                let err = format!("{:#}", result.unwrap_err());
+                assert!(err.contains("received 1 bytes"), "{err}");
+                assert!(!err.contains("test-key"));
+                assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+}
