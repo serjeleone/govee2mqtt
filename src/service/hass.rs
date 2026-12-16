@@ -166,13 +166,16 @@ impl HassClient {
 
     async fn register_with_hass(&self, state: &StateHandle) -> anyhow::Result<()> {
         let _registration = self.registration_lock.lock().await;
+        // Snapshot readiness before enumeration: a concurrent refresh can
+        // complete while configs for an earlier inventory are being published.
+        let ready = self.discovery_ready(state).await;
         let entities = enumerate_all_entites(state).await?;
         self.clear_recorded_config_topics();
 
         // Register the configs
         log::trace!("register_with_hass: register entities");
         entities.publish_config(state, self).await?;
-        self.purge_stale_discovery_topics(state).await?;
+        self.purge_stale_discovery_topics(state, ready).await?;
 
         // Allow hass extra time to register the entities before
         // we mark them as available
@@ -232,17 +235,20 @@ impl HassClient {
             .collect()
     }
 
-    async fn purge_stale_discovery_topics(&self, state: &StateHandle) -> anyhow::Result<()> {
+    async fn discovery_ready(&self, state: &StateHandle) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        (state.get_undoc_client().await.is_none() || state.virtual_topology_complete.load(Acquire))
+            && (state.get_platform_client().await.is_none() || state.platform_inventory_complete.load(Acquire))
+    }
+
+    async fn purge_stale_discovery_topics(&self, state: &StateHandle, ready: bool) -> anyhow::Result<()> {
         let current_topics = self.recorded_config_topics();
         let prior_topics = load_discovery_topics_cache();
         let current_topic_set: BTreeSet<_> = current_topics.iter().cloned().collect();
         let complete = state
             .one_click_sync_complete
             .load(std::sync::atomic::Ordering::Relaxed);
-        let topology_complete = state
-            .virtual_topology_complete
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let preserve_topology = !topology_complete && state.get_undoc_client().await.is_some();
+        let preserve_topology = !ready || !self.discovery_ready(state).await;
         let (current_topic_set, stale_topics) = crate::service::one_click::reconcile_discovery(
             &prior_topics,
             &current_topic_set,
@@ -252,6 +258,10 @@ impl HassClient {
         for topic in stale_topics {
             log::info!("Removing stale Home Assistant discovery topic {topic}");
             self.publish_retained(&topic, "").await?;
+        }
+
+        if preserve_topology {
+            return save_discovery_topics_cache(&current_topic_set.into_iter().collect::<Vec<_>>());
         }
 
         for topic in self
@@ -421,7 +431,7 @@ fn discovery_topics_cache_path() -> PathBuf {
     path
 }
 
-fn load_discovery_topics_cache() -> Vec<String> {
+pub(crate) fn load_discovery_topics_cache() -> Vec<String> {
     let path = discovery_topics_cache_path();
     let Ok(data) = fs::read_to_string(path) else {
         return vec![];

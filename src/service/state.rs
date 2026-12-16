@@ -62,6 +62,7 @@ pub struct State {
     video_dreamview_centers: Mutex<HashSet<String>>,
     pub one_click_sync_complete: std::sync::atomic::AtomicBool,
     pub iot_connected: std::sync::atomic::AtomicBool,
+    pub platform_inventory_complete: std::sync::atomic::AtomicBool,
     pub virtual_topology_complete: std::sync::atomic::AtomicBool,
     pub event_bus: crate::service::event_bus::EventBus,
     /// Govee official MQTT push stats
@@ -86,6 +87,7 @@ impl Default for State {
             video_dreamview_centers: Default::default(),
             one_click_sync_complete: std::sync::atomic::AtomicBool::new(false),
             iot_connected: std::sync::atomic::AtomicBool::new(false),
+            platform_inventory_complete: std::sync::atomic::AtomicBool::new(false),
             virtual_topology_complete: std::sync::atomic::AtomicBool::new(false),
             event_bus: crate::service::event_bus::EventBus::new(),
             push_connected: std::sync::atomic::AtomicBool::new(false),
@@ -159,7 +161,19 @@ impl State {
             "Loaded topology for {} virtual group/scene controls",
             controls.len()
         );
-        *self.virtual_controls.lock().await = controls;
+        let devices = self.devices().await;
+        let mut current = self.virtual_controls.lock().await;
+        let mut next = controls;
+        // A partial layout may omit an entry for a known Platform object.
+        // An explicit group/scene match always supersedes the earlier kind.
+        for device in devices.iter().filter(|d| d.sku == "GeneralGroup") {
+            if !next.iter().any(|d| definition_matches_device(d, device)) {
+                if let Some(prior) = current.iter().find(|d| definition_matches_device(d, device)) {
+                    next.push(prior.clone());
+                }
+            }
+        }
+        *current = next;
     }
 
     pub async fn set_video_dreamview_centers(&self, centers: HashSet<String>) {
@@ -202,10 +216,36 @@ impl State {
             .cloned()
     }
 
+    pub async fn seed_scenic_controls(&self, topics: &[String]) {
+        let devices = self.devices().await;
+        let known = crate::service::virtual_controls::known_scenic_controls(&devices, topics);
+        let mut current = self.virtual_controls.lock().await;
+        for previous in known {
+            if !current.iter().any(|entry| entry.ids.iter().any(|id| previous.ids.contains(id))) {
+                current.push(previous);
+            }
+        }
+    }
+
+    pub async fn virtual_kind(&self, device: &Device) -> Option<VirtualDeviceKind> {
+        if device.sku == "GeneralGroup" {
+            if let Some(definition) = self.virtual_control_for_device(device).await {
+                return Some(definition.kind);
+            }
+        }
+        VirtualDeviceKind::from_sku(&device.sku)
+    }
+
     pub async fn virtual_control_for_device(
         &self,
         device: &Device,
     ) -> Option<VirtualControlDefinition> {
+        if device.sku == "GeneralGroup" {
+            let definitions = self.virtual_controls.lock().await;
+            // Do not infer identity from labels or a single remaining candidate.
+            return definitions.iter()
+                .find(|d| definition_matches_device(d, device)).cloned();
+        }
         let kind = VirtualDeviceKind::from_sku(&device.sku)?;
         let selected = {
             let definitions = self.virtual_controls.lock().await;
@@ -265,7 +305,7 @@ impl State {
         &self,
         device: &Device,
     ) -> Option<crate::service::device::DeviceState> {
-        match VirtualDeviceKind::from_sku(&device.sku) {
+        match self.virtual_kind(device).await {
             None => return device.device_state(),
             Some(VirtualDeviceKind::DreamViewScene) => return None,
             _ => {}
@@ -600,6 +640,9 @@ impl State {
     }
 
     pub async fn poll_platform_api(self: &Arc<Self>, device: &Device) -> anyhow::Result<bool> {
+        if VirtualDeviceKind::from_sku(&device.sku).is_some() {
+            return Ok(false);
+        }
         // `device` is a cloned snapshot from state.devices(). The cooldown field
         // may be stale within a single poll cycle, but is accurate across cycles
         // since the 30-min cooldown far exceeds the 30s poll interval.

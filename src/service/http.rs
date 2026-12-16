@@ -200,7 +200,7 @@ async fn list_devices(State(state): State<StateHandle>) -> Result<Response, Resp
     let now = chrono::Utc::now();
     let mut result = Vec::with_capacity(devices.len() + topology.len());
     for d in devices {
-        let virtual_kind = VirtualDeviceKind::from_sku(&d.sku);
+        let virtual_kind = state.virtual_kind(&d).await;
         let is_virtual = virtual_kind.is_some();
         let device_state = state.effective_device_state(&d).await;
         let virtual_member_count = if is_virtual {
@@ -1680,6 +1680,7 @@ mod command_regression_tests {
             ("R2A80", "AA:BB", "dreamViewToggle"),
             ("DreamViewScenic", "12131030", "powerSwitch"),
             ("DreamViewScenic", "29046484", "powerSwitch"),
+            ("GeneralGroup", "7654", "powerSwitch"),
         ] {
             let info = serde_json::from_value(json!({
                 "sku":sku, "device":id, "deviceName":id,
@@ -1703,6 +1704,7 @@ mod command_regression_tests {
         for (path, instance, id) in [
             ("/api/device/AABB/dreamview", "dreamViewToggle", "AA:BB"),
             ("/api/device/12131030/power", "powerSwitch", "12131030"),
+            ("/api/virtual-control/7654/power", "powerSwitch", "7654"),
             (
                 "/api/virtual-control/12131030/power",
                 "powerSwitch",
@@ -1729,6 +1731,9 @@ mod command_regression_tests {
                 assert_eq!(response.status(), StatusCode::OK, "{path}/{action}");
                 let request = calls.lock().unwrap().last().unwrap().clone();
                 assert_eq!(request["payload"]["device"], id);
+                if id == "7654" {
+                    assert_eq!(request["payload"]["sku"], "GeneralGroup");
+                }
                 assert_eq!(request["payload"]["capability"]["instance"], instance);
                 assert_eq!(request["payload"]["capability"]["value"], value);
             }

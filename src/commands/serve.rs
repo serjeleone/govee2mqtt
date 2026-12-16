@@ -188,12 +188,18 @@ async fn enumerate_devices_via_platform_api(
     };
 
     log::info!("Querying Platform API for device list...");
+    state.platform_inventory_complete.store(false, std::sync::atomic::Ordering::Release);
     let devices = client.get_devices().await?;
+    let has_inventory = !devices.is_empty();
     log::info!("Platform API returned {} devices", devices.len());
     for info in devices {
         let mut device = state.device_mut(&info.sku, &info.device).await;
         device.set_http_device_info(info);
     }
+    if state.get_undoc_client().await.is_some() {
+        state.seed_scenic_controls(&crate::service::hass::load_discovery_topics_cache()).await;
+    }
+    state.platform_inventory_complete.store(has_inventory, std::sync::atomic::Ordering::Release);
     if let Some(hass) = state.get_hass_client().await {
         hass.re_register(&state).await?;
     }
@@ -201,12 +207,13 @@ async fn enumerate_devices_via_platform_api(
 }
 
 async fn refresh_virtual_control_topology(state: StateHandle, client: GoveeUndocumentedApi) {
+    state.virtual_topology_complete.store(false, std::sync::atomic::Ordering::Release);
     let topology = client.get_home_layout().await;
     match topology {
+        Ok(components) if components.is_empty() => {
+            log::debug!("Empty Home Layout, keeping last confirmed controls");
+        }
         Ok(components) => {
-            state
-                .virtual_topology_complete
-                .store(true, std::sync::atomic::Ordering::Relaxed);
             state
                 .set_video_dreamview_centers(
                     crate::service::virtual_controls::parse_video_dreamview_centers(&components),
@@ -217,6 +224,9 @@ async fn refresh_virtual_control_topology(state: StateHandle, client: GoveeUndoc
                     &components,
                 ))
                 .await;
+            state.virtual_topology_complete.store(
+                true, std::sync::atomic::Ordering::Release,
+            );
         }
         Err(err) => {
             // Group topology improves aggregate state but is not required for
@@ -314,6 +324,7 @@ impl ServeCommand {
             });
         }
         if let Ok(client) = args.undoc_args.api_client() {
+            state.seed_scenic_controls(&crate::service::hass::load_discovery_topics_cache()).await;
             state.set_undoc_client(client.clone()).await;
             match enumerate_devices_via_undo_api(
                 state.clone(),
@@ -438,7 +449,7 @@ impl ServeCommand {
                             &cap.parameters,
                             Some(DeviceParameters::Enum { options }) if options.is_empty()
                         ) {
-                            log::warn!(
+                            log::debug!(
                                 "  Platform API advertises {instance}, but returns no options. \
                                  Dedicated Home Assistant controls for it cannot be published \
                                  until Govee provides usable option data."
@@ -525,11 +536,7 @@ impl ServeCommand {
             .opt_api_key()
             .map(|key| key.filter(|_| state.control_mode().allows_cloud()))
         {
-            if let Err(err) =
-                crate::service::govee_push::start_govee_push_client(&api_key, state.clone()).await
-            {
-                log::warn!("Failed to start Govee push client: {err:#}");
-            }
+            crate::service::govee_push::start_govee_push_client(api_key, state.clone());
         }
 
         let shutdown_state = state.clone();

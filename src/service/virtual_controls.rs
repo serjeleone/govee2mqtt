@@ -18,7 +18,7 @@ pub enum VirtualDeviceKind {
 impl VirtualDeviceKind {
     pub fn from_sku(sku: &str) -> Option<Self> {
         match sku {
-            "BaseGroup" => Some(Self::BaseGroup),
+            "BaseGroup" | "GeneralGroup" => Some(Self::BaseGroup),
             "DreamViewScenic" => Some(Self::DreamViewScene),
             "MusicDreamView" => Some(Self::MusicDreamView),
             _ => None,
@@ -149,7 +149,20 @@ fn definition_from_json(
             push_unique_case_insensitive(&mut ids, id);
         }
     }
-    if include_component_id {
+    // Prefer the actual saved object IDs. Container, preset and room IDs
+    // are not unique across entries in a mixed layout.
+    if kind == VirtualDeviceKind::DreamViewScene && object.get("type").and_then(JsonValue::as_u64) == Some(13) {
+        let mut scene_ids = Vec::new();
+        for field in ["gId", "feastId"] {
+            if let Some(id) = json_identifier(object.get(field)) {
+                push_unique_case_insensitive(&mut scene_ids, id);
+            }
+        }
+        if !scene_ids.is_empty() {
+            ids = scene_ids;
+        }
+    }
+    if include_component_id && (ids.is_empty() || kind != VirtualDeviceKind::DreamViewScene) {
         if let Some(component_id) = component_id.filter(|id| *id > 0) {
             push_unique_case_insensitive(&mut ids, component_id.to_string());
         }
@@ -185,6 +198,13 @@ fn entry_feast_type(entry: &JsonValue, fallback: Option<u64>) -> Option<u64> {
     entry
         .get("feastType")
         .and_then(JsonValue::as_u64)
+        // Mixed DreamView components describe each saved mode by entry type.
+        .or_else(|| match entry.get("type")?.as_u64()? {
+            10 => Some(3),
+            11 => Some(1),
+            13 => Some(2),
+            _ => None,
+        })
         .or(fallback)
 }
 
@@ -241,11 +261,8 @@ fn video_dreamview_definition(
     })
 }
 
-/// Extract BaseGroup and all DreamView modes from the undocumented home-layout
-/// response. Govee uses `feastType` 1 for Music DreamView, 2 for ScenicView and
-/// 3 for video DreamView. All DreamView modes are controlled through the
-/// selected physical sync center's `dreamViewToggle`; the physical device is
-/// therefore not itself exposed as a DreamView switch.
+/// Legacy layouts group modes by feastType. Mixed layouts can include
+/// video, music and ScenicView entries within the same component.
 pub fn parse_virtual_controls(
     components: &[OneClickComponent],
 ) -> Vec<VirtualControlDefinition> {
@@ -308,7 +325,11 @@ pub fn parse_virtual_controls(
                     VirtualDeviceKind::MusicDreamView
                 },
                 Some(component.component_id),
-                component.main_device.as_ref(),
+                if entry.get("type").is_some() && component.feast_type != feast_type {
+                    None
+                } else {
+                    component.main_device.as_ref()
+                },
                 dreamview_entries.len() == 1,
             ) {
                 // Only suppress the unnamed/default Music DreamView placeholder.
@@ -372,6 +393,10 @@ pub fn definition_matches_device(
     definition: &VirtualControlDefinition,
     device: &Device,
 ) -> bool {
+    if device.sku == "GeneralGroup" {
+        return matches!(definition.kind, VirtualDeviceKind::BaseGroup | VirtualDeviceKind::DreamViewScene)
+            && definition.ids.iter().any(|id| id == &device.id);
+    }
     VirtualDeviceKind::from_sku(&device.sku) == Some(definition.kind)
         && (definition
             .ids
@@ -379,6 +404,27 @@ pub fn definition_matches_device(
             .any(|id| id.eq_ignore_ascii_case(&device.id))
             || (!definition.name.is_empty()
                 && definition.name.eq_ignore_ascii_case(&device.name())))
+}
+
+/// The discovery index records the last published classification even
+/// before the first account synchronization in a new process.
+pub(crate) fn known_scenic_controls(
+    devices: &[Device], topics: &[String],
+) -> Vec<VirtualControlDefinition> {
+    devices.iter().filter(|device| device.sku == "GeneralGroup").filter_map(|device| {
+        let id = crate::service::hass::topic_safe_id(device);
+        let pair = ["on", "off"].iter().all(|action| {
+            let suffix = format!("/button/gv2mqtt-{id}-powerSwitch-{action}/config");
+            topics.iter().any(|topic| topic.ends_with(&suffix))
+        });
+        pair.then(|| VirtualControlDefinition {
+            kind: VirtualDeviceKind::DreamViewScene,
+            ids: vec![device.id.clone()],
+            name: device.name(),
+            member_ids: vec![],
+            control_device_id: None,
+        })
+    }).collect()
 }
 
 fn find_device<'a>(devices: &'a HashMap<String, Device>, id: &str) -> Option<&'a Device> {
@@ -592,6 +638,32 @@ mod tests {
             video_url: None,
             one_clicks: vec![],
         }
+    }
+
+    #[test]
+    fn mixed_layout_classifies_saved_modes_by_id() {
+        use serde_json::json;
+        let mut mixed = dreamview_component(3, json!({"device":"VIDEO"}), vec![
+            json!({"gId":11,"type":10,"name":"Video"}),
+            json!({"gId":22,"type":11,"name":"Music","feastMainDevice":{"device":"AUDIO"}}),
+            json!({"gId":33,"feastId":33,"type":13,"name":"First","groupId":44}),
+            json!({"gId":55,"feastId":55,"type":13,"name":"Second"}),
+        ]);
+        mixed.groups.push(json!({"gId":44,"name":"First","type":1}));
+        let components = [mixed];
+        let definitions = parse_virtual_controls(&components);
+        assert_eq!(definitions.len(), 5);
+        assert_eq!(parse_video_dreamview_centers(&components), HashSet::from(["video".to_string()]));
+        for (id, kind) in [("33", VirtualDeviceKind::DreamViewScene),
+                           ("55", VirtualDeviceKind::DreamViewScene),
+                           ("44", VirtualDeviceKind::BaseGroup)] {
+            let device = Device::new("GeneralGroup", id);
+            let kinds: Vec<_> = definitions.iter().filter(|d| definition_matches_device(d, &device))
+                .map(|d| d.kind).collect();
+            assert_eq!(kinds, vec![kind]);
+        }
+        assert_eq!(entry_feast_type(&json!({"feastType":1,"type":13}), Some(3)), Some(1));
+        assert_eq!(entry_feast_type(&json!({"type":99}), Some(2)), Some(2));
     }
 
     #[test]

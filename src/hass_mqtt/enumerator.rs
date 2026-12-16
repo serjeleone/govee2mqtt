@@ -238,7 +238,7 @@ pub async fn enumerate_entities_for_device<'a>(
             ));
         }
     }
-    if crate::service::virtual_controls::VirtualDeviceKind::from_sku(&d.sku)
+    if state.virtual_kind(d).await
         == Some(crate::service::virtual_controls::VirtualDeviceKind::DreamViewScene)
     {
         for enabled in [true, false] {
@@ -375,6 +375,43 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn general_group_publishes_only_confirmed_scenic_buttons() {
+        use crate::service::virtual_controls::{known_scenic_controls, VirtualDeviceKind};
+        let state = Arc::new(State::new());
+        let topics = ["on", "off"].map(|action| {
+            format!("homeassistant/button/gv2mqtt-123-powerSwitch-{action}/config")
+        });
+        for id in ["123", "456"] {
+            let mut device = state.device_mut("GeneralGroup", id).await;
+            device.set_http_device_info(serde_json::from_value(json!({
+                "sku":"GeneralGroup", "device":id, "deviceName":id, "type":"NONE",
+                "capabilities":[]
+            })).unwrap());
+        }
+        let devices = state.devices().await;
+        let known = known_scenic_controls(&devices, &topics);
+        assert_eq!(known.len(), 1);
+        state.set_virtual_controls(known.clone()).await;
+        state.set_virtual_controls(vec![]).await;
+        let mut entities = EntityList::new();
+        for d in &devices {
+            enumerate_entities_for_device(d, &state, &mut entities).await.unwrap();
+        }
+        let client = HassClient::new_test();
+        entities.publish_config(&state, &client).await.unwrap();
+        let messages = client.published_messages();
+        for action in ["on", "off"] {
+            assert!(messages.iter().any(|(t, _)| t.ends_with(&format!("/gv2mqtt-123-powerSwitch-{action}/config"))));
+            assert!(!messages.iter().any(|(t, _)| t.ends_with(&format!("/gv2mqtt-456-powerSwitch-{action}/config"))));
+        }
+        let mut group = known[0].clone();
+        group.kind = VirtualDeviceKind::BaseGroup;
+        state.set_virtual_controls(vec![group]).await;
+        let d = state.device_by_id("123").await.unwrap();
+        assert_eq!(state.virtual_kind(&d).await, Some(VirtualDeviceKind::BaseGroup));
+    }
 
     #[tokio::test]
     async fn light_scene_select_is_published_when_catalog_has_scenes_even_without_capability() {

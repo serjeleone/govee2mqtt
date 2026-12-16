@@ -1,5 +1,15 @@
 # Changelog
 
+## [2026-12-16.2]
+
+### Changed
+
+- Improved ScenicView, Music DreamView and video DreamView detection in mixed Govee Home layouts.
+- Matched GeneralGroup controls to saved scenes by ID while keeping the original Platform API SKU.
+- Kept MQTT Discovery consistent during partial cloud synchronization.
+- Added background Push API connections with DNS failover, subscription checks and automatic retries.
+- Moved empty DIY scene and snapshot option messages to debug logging.
+
 ## [2026-12-16]
 
 ### Fixed

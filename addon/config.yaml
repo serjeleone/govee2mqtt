@@ -1,6 +1,6 @@
 name: Govee to MQTT Bridge
 image: ghcr.io/serjeleone/{arch}-govee2mqtt-addon
-version: "2026-12-16"
+version: "2026-12-16.2"
 slug: govee2mqtt-lite
 description: Control Govee Devices
 url: https://github.com/serjeleone/govee2mqtt

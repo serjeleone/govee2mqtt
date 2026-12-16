@@ -124,8 +124,8 @@ maintainer="$(read_scalar "$repository_file" maintainer)"
 expected_url="https://github.com/$repository"
 expected_addon_image="$registry/$repository_owner/{arch}-$repository_name-addon"
 
-[[ "$version" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
-  || fail "addon/config.yaml version must use YYYY-MM-DD: '$version'"
+[[ "$version" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}([.][1-9][0-9]*)?$ ]] \
+  || fail "addon/config.yaml version must use YYYY-MM-DD or YYYY-MM-DD.N: '$version'"
 [[ "$addon_image" == "$expected_addon_image" ]] \
   || fail "addon image must be '$expected_addon_image', got '$addon_image'"
 [[ "$addon_url" == "$expected_url" ]] \
@@ -136,8 +136,8 @@ expected_addon_image="$registry/$repository_owner/{arch}-$repository_name-addon"
   || fail "repository maintainer must be '$repository_owner', got '$maintainer'"
 
 if [[ -n "${RELEASE_TAG:-}" ]]; then
-  [[ "$RELEASE_TAG" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
-    || fail "Release tag must use YYYY-MM-DD: '$RELEASE_TAG'"
+  [[ "$RELEASE_TAG" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}([.][1-9][0-9]*)?$ ]] \
+    || fail "Release tag must use YYYY-MM-DD or YYYY-MM-DD.N: '$RELEASE_TAG'"
   [[ "$RELEASE_TAG" == "$version" ]] \
     || fail "Release tag '$RELEASE_TAG' does not match add-on version '$version'"
 fi
